@@ -65,8 +65,9 @@ jobs:
           test -s "$img"
           test "$(stat -c %s "$img")" -le 16384000
           src/staging_dir/host/bin/fwtool -i metadata.json "$img"
-          jq -e '(.supported_devices | index("dlink,dir-882-a1")) != null and .version.target == "ramips/mt7621" and .version.version == "25.12.6"' metadata.json
-          grep -F 'VHT_GROUP(2, 1, BW_160)' src/build_dir/target-*/linux-ramips_mt7621/mac80211-*/backports-6.18.55/net/mac80211/rc80211_minstrel_ht.c
+          cat metadata.json
+          jq -e '((.new_supported_devices // .supported_devices) | index("dlink,dir-882-a1")) != null and .version.target == "ramips/mt7621" and .version.version == "25.12.6"' metadata.json
+          find src/build_dir -path '*/backports-6.18.55/net/mac80211/rc80211_minstrel_ht.c' -exec grep -HF 'VHT_GROUP(2, 1, BW_160)' {} + | grep -F BW_160
           mkdir output
           cp "$img" output/EXPERIMENTAL-dir882-a1-25.12.6-vht160-sysupgrade.bin
           cp build.config metadata.json src/feeds.conf "$out"/*.manifest output/
