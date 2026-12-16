@@ -1,0 +1,294 @@
+--- a/mt76.h
++++ b/mt76.h
+@@ -467,6 +467,7 @@
+ };
+ 
+ struct mt76_rx_tid {
++	struct dir882_lab *lab;
+ 	struct rcu_head rcu_head;
+ 
+ 	struct mt76_dev *dev;
+--- a/agg-rx.c
++++ b/agg-rx.c
+@@ -4,8 +4,16 @@
+  */
+ #include "mt76.h"
+ 
+-static unsigned long mt76_aggr_tid_to_timeo(u8 tidno)
+-{
++static unsigned long mt76_aggr_tid_to_timeo(struct mt76_rx_tid *tid)
++{
++	u8 tidno = tid->num;
++
++	if (tid->lab && dir882_selected(tid->lab, tidno)) {
++		u32 ms = READ_ONCE(tid->lab->reorder_ms);
++
++		if (ms)
++			return msecs_to_jiffies(ms);
++	}
+ 	/* Currently voice traffic (AC_VO) always runs without aggregation,
+ 	 * no special handling is needed. AC_BE/AC_BK use tids 0-3. Just check
+ 	 * for non AC_BK/AC_BE and set smaller timeout for it. */
+@@ -23,6 +31,14 @@
+ 	if (!skb)
+ 		return;
+ 
++	if (tid->lab && READ_ONCE(tid->lab->stats)) {
++		struct mt76_rx_status *s = (void *)skb->cb;
++		u32 ms = jiffies_to_msecs((u32)jiffies - s->reorder_time);
++		int b = ms < 5 ? 0 : ms < 10 ? 1 : ms < 20 ? 2 : ms < 40 ? 3 :
++			ms < 80 ? 4 : ms < 120 ? 5 : ms < 200 ? 6 : 7;
++
++		atomic_inc(&tid->lab->wait_ms[b]);
++	}
+ 	tid->reorder_buf[idx] = NULL;
+ 	tid->nframes--;
+ 	__skb_queue_tail(frames, skb);
+@@ -78,9 +94,11 @@
+ 		status = (struct mt76_rx_status *)skb->cb;
+ 		if (!time_after32(jiffies,
+ 				  status->reorder_time +
+-				  mt76_aggr_tid_to_timeo(tid->num)))
++				  mt76_aggr_tid_to_timeo(tid)))
+ 			continue;
+ 
++		if (tid->lab && READ_ONCE(tid->lab->stats))
++			atomic_inc(&tid->lab->expired);
+ 		mt76_rx_aggr_release_frames(tid, frames, status->seqno);
+ 	}
+ 
+@@ -108,7 +126,7 @@
+ 
+ 	if (nframes)
+ 		ieee80211_queue_delayed_work(tid->dev->hw, &tid->reorder_work,
+-					     mt76_aggr_tid_to_timeo(tid->num));
++					     mt76_aggr_tid_to_timeo(tid));
+ 	mt76_rx_complete(dev, &frames, NULL);
+ 
+ 	rcu_read_unlock();
+@@ -162,6 +180,16 @@
+ 	if (!sta)
+ 		return;
+ 
++	if (READ_ONCE(sta->lab.stats)) {
++		atomic_inc(&sta->lab.rx_tid[tidno]);
++		if (status->encoding == RX_ENC_VHT)
++			dir882_rate(&sta->lab, 1, status->bw == RATE_INFO_BW_160 ? 3 :
++				    status->bw == RATE_INFO_BW_80 ? 2 :
++				    status->bw == RATE_INFO_BW_40 ? 1 : 0,
++				    status->rate_idx, status->nss,
++				    status->enc_flags & RX_ENC_FLAG_SHORT_GI);
++	}
++
+ 	if (!status->aggr) {
+ 		if (!(status->flag & RX_FLAG_8023))
+ 			mt76_rx_aggr_check_ctl(skb, frames);
+@@ -198,6 +226,8 @@
+ 	}
+ 
+ 	if (sn_less) {
++		if (READ_ONCE(sta->lab.stats))
++			atomic_inc(&sta->lab.late);
+ 		__skb_unlink(skb, frames);
+ 		dev_kfree_skb(skb);
+ 		goto out;
+@@ -217,6 +247,8 @@
+ 	 * by releasing previous frames
+ 	 */
+ 	if (!ieee80211_sn_less(seqno, head + size)) {
++		if (READ_ONCE(sta->lab.stats))
++			atomic_inc(&sta->lab.overshoot);
+ 		head = ieee80211_sn_inc(ieee80211_sn_sub(seqno, size));
+ 		mt76_rx_aggr_release_frames(tid, frames, head);
+ 	}
+@@ -225,6 +257,8 @@
+ 
+ 	/* Discard if the current slot is already in use */
+ 	if (tid->reorder_buf[idx]) {
++		if (READ_ONCE(sta->lab.stats))
++			atomic_inc(&sta->lab.duplicate);
+ 		dev_kfree_skb(skb);
+ 		goto out;
+ 	}
+@@ -232,10 +266,17 @@
+ 	status->reorder_time = jiffies;
+ 	tid->reorder_buf[idx] = skb;
+ 	tid->nframes++;
++	if (READ_ONCE(sta->lab.stats)) {
++		int d = tid->nframes;
++
++		atomic_inc(&sta->lab.buffered);
++		atomic_inc(&sta->lab.depth[d <= 1 ? 0 : d <= 4 ? 1 :
++					  d <= 8 ? 2 : d <= 16 ? 3 : 4]);
++	}
+ 	mt76_rx_aggr_release_head(tid, frames);
+ 
+ 	ieee80211_queue_delayed_work(tid->dev->hw, &tid->reorder_work,
+-				     mt76_aggr_tid_to_timeo(tid->num));
++				     mt76_aggr_tid_to_timeo(tid));
+ 
+ out:
+ 	spin_unlock_bh(&tid->lock);
+@@ -252,6 +293,8 @@
+ 	if (!tid)
+ 		return -ENOMEM;
+ 
++	if (wcid_to_sta(wcid))
++		tid->lab = &wcid_to_sta(wcid)->lab;
+ 	tid->dev = dev;
+ 	tid->head = ssn;
+ 	tid->size = size;
+--- a/mt7615/main.c
++++ b/mt7615/main.c
+@@ -819,6 +819,19 @@
+ 	mtxq = (struct mt76_txq *)txq->drv_priv;
+ 
+ 	mt7615_mutex_acquire(dev);
++
++	if (READ_ONCE(sta->lab.stats)) {
++		if (action == IEEE80211_AMPDU_RX_START)
++			atomic_inc(&sta->lab.rx_start);
++		if (action == IEEE80211_AMPDU_RX_STOP)
++			atomic_inc(&sta->lab.rx_stop);
++		if (action == IEEE80211_AMPDU_TX_OPERATIONAL)
++			atomic_inc(&sta->lab.tx_start);
++		if (action == IEEE80211_AMPDU_TX_STOP_CONT ||
++		    action == IEEE80211_AMPDU_TX_STOP_FLUSH ||
++		    action == IEEE80211_AMPDU_TX_STOP_FLUSH_CONT)
++			atomic_inc(&sta->lab.tx_stop);
++	}
+ 
+ 	switch (action) {
+ 	case IEEE80211_AMPDU_RX_START:
+--- a/mt7615/mt7615.h
++++ b/mt7615/mt7615.h
+@@ -145,6 +145,7 @@
+ };
+ 
+ struct mib_stats {
++	u32 lab_mpdu, lab_ack, lab_hist[8];
+ 	u32 ack_fail_cnt;
+ 	u32 fcs_err_cnt;
+ 	u32 rts_cnt;
+--- a/mt7615/mac.c
++++ b/mt7615/mac.c
+@@ -835,6 +835,23 @@
+ 		tx_count = 0x1f;
+ 	}
+ 
++	if (sta && !multicast && ieee80211_is_data_qos(fc) &&
++	    !ieee80211_is_qos_nullfunc(fc)) {
++		u8 tid = *ieee80211_get_qos_ctl(hdr) & 15;
++		u32 cap = READ_ONCE(sta->lab.tx_attempt_cap);
++
++		if (READ_ONCE(sta->lab.stats))
++			atomic_inc(&sta->lab.tx_tid[tid & 15]);
++		if (cap && tx_count > cap && dir882_selected(&sta->lab, tid) &&
++		    !(rate->idx >= 0 && rate->count) &&
++		    !(info->flags & (IEEE80211_TX_CTL_RATE_CTRL_PROBE |
++				     IEEE80211_TX_CTL_INJECTED | IEEE80211_TX_CTL_NO_ACK)) &&
++		    !(info->control.flags & IEEE80211_TX_CTRL_PORT_CTRL_PROTO)) {
++			tx_count = cap;
++			if (READ_ONCE(sta->lab.stats))
++				atomic_inc(&sta->lab.cap_hits);
++		}
++	}
+ 	val = FIELD_PREP(MT_TXD3_REM_TX_COUNT, tx_count);
+ 	if (info->flags & IEEE80211_TX_CTL_INJECTED) {
+ 		seqno = le16_to_cpu(hdr->seq_ctrl);
+@@ -1315,6 +1332,26 @@
+ 	fixed_rate = txs & MT_TXS0_FIXED_RATE;
+ 	final_rate = FIELD_GET(MT_TXS0_TX_RATE, txs);
+ 	ack_timeout = txs & MT_TXS0_ACK_TIMEOUT;
++	{
++		struct ieee80211_sta *s = wcid_to_sta(&sta->wcid);
++
++		if (s && READ_ONCE(s->lab.stats)) {
++			atomic_inc(&s->lab.txs);
++			atomic_add(count, &s->lab.attempts);
++			if (ampdu)
++				atomic_inc(&s->lab.ampdu);
++			if (txs & MT_TXS0_BA_ERROR)
++				atomic_inc(&s->lab.ba_error);
++			if (txs & MT_TXS0_ACK_TIMEOUT)
++				atomic_inc(&s->lab.ack_timeout);
++			if (txs & MT_TXS0_RTS_TIMEOUT)
++				atomic_inc(&s->lab.rts_timeout);
++			if (txs & MT_TXS0_QUEUE_TIMEOUT)
++				atomic_inc(&s->lab.queue_timeout);
++			if (txs & MT_TXS0_TXOP_TIMEOUT)
++				atomic_inc(&s->lab.txop_timeout);
++		}
++	}
+ 
+ 	if (!ampdu && (txs & MT_TXS0_RTS_TIMEOUT))
+ 		return false;
+@@ -1423,6 +1460,17 @@
+ 
+ 		final_rate_flags |= IEEE80211_TX_RC_VHT_MCS;
+ 		final_rate = (final_rate & MT_TX_RATE_IDX) | (final_nss << 4);
++		{
++			struct ieee80211_sta *s = wcid_to_sta(&sta->wcid);
++
++			if (s && READ_ONCE(s->lab.stats))
++				dir882_rate(&s->lab, 0,
++					    final_rate_flags & IEEE80211_TX_RC_160_MHZ_WIDTH ? 3 :
++					    final_rate_flags & IEEE80211_TX_RC_80_MHZ_WIDTH ? 2 :
++					    final_rate_flags & IEEE80211_TX_RC_40_MHZ_WIDTH ? 1 : 0,
++					    final_rate & 15, final_nss + 1,
++					    final_rate_flags & IEEE80211_TX_RC_SHORT_GI);
++		}
+ 		break;
+ 	default:
+ 		return false;
+@@ -1977,6 +2025,8 @@
+ 	if (val) {
+ 		val2 = mt76_get_field(dev, MT_MIB_SDR15(ext_phy),
+ 				      MT_MIB_AMPDU_ACK_COUNT);
++		mib->lab_mpdu += val;
++		mib->lab_ack += val2;
+ 		mib->aggr_per = 1000 * (val - val2) / val;
+ 	}
+ 
+@@ -1992,6 +2042,8 @@
+ 						  val);
+ 
+ 		val = mt76_rr(dev, MT_TX_AGG_CNT(ext_phy, i));
++		mib->lab_hist[2 * i] += val & 0xffff;
++		mib->lab_hist[2 * i + 1] += val >> 16;
+ 		phy->mt76->aggr_stats[aggr++] += val & 0xffff;
+ 		phy->mt76->aggr_stats[aggr++] += val >> 16;
+ 	}
+--- a/mt7615/debugfs.c
++++ b/mt7615/debugfs.c
+@@ -324,6 +324,22 @@
+ }
+ 
+ DEFINE_SHOW_ATTRIBUTE(mt7615_ampdu_stat);
++
++static int mt7615_lab_mib_show(struct seq_file *file, void *data)
++{
++	struct mt7615_dev *dev = file->private;
++	struct mib_stats *m = &dev->phy.mib;
++	int i;
++
++	seq_printf(file, "radio mpdu=%u ack=%u ba_miss=%u ack_fail=%u fcs=%u rts=%u rts_retry=%u hist=",
++		   m->lab_mpdu, m->lab_ack, m->ba_miss_cnt, m->ack_fail_cnt,
++		   m->fcs_err_cnt, m->rts_cnt, m->rts_retries_cnt);
++	for (i = 0; i < 8; i++)
++		seq_printf(file, "%u,", m->lab_hist[i]);
++	seq_puts(file, "\n");
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(mt7615_lab_mib);
+ 
+ static void
+ mt7615_radio_read_phy(struct mt7615_phy *phy, struct seq_file *s)
+@@ -561,6 +577,7 @@
+ 					    mt76_queues_read);
+ 	debugfs_create_devm_seqfile(dev->mt76.dev, "acq", dir,
+ 				    mt7615_queues_acq);
++	debugfs_create_file("lab_mib", 0400, dir, dev, &mt7615_lab_mib_fops);
+ 	debugfs_create_file("ampdu_stat", 0400, dir, dev, &mt7615_ampdu_stat_fops);
+ 	debugfs_create_file("scs", 0600, dir, dev, &fops_scs);
+ 	debugfs_create_file("dbdc", 0600, dir, dev, &fops_dbdc);
