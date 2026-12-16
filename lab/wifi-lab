@@ -1,0 +1,61 @@
+#!/bin/sh
+set -eu
+usage() {
+ cat <<'EOF'
+wifi-lab list
+wifi-lab <5GHz-interface> <client-MAC> show|stats|reset
+wifi-lab <5GHz-interface> <client-MAC> set NAME VALUE
+ tx_ba rx_ba: auto|off
+ tx_window: auto|4|8|12|24|36|48|54|64
+ rx_window: auto|8|16|32|64
+ reorder_ms: auto|20|40|60|100
+ tx_amsdu: auto|off|2048|4096
+ rc_ampdu_est: auto|1|2|4|8|16
+ tx_attempt_cap: auto|4|8|12
+ tid_mask: auto (TID 0)|1..255 (decimal bitmap)
+ stats: on|off
+Recheck show under traffic after BA renegotiation. Reset restores defaults.
+EOF
+}
+base=/sys/kernel/debug/ieee80211
+case ${1:-} in
+ list) iw dev; for f in "$base"/phy*/netdev:*/stations/*/vht_lab; do [ ! -f "$f" ] || echo "$f"; done; exit 0;;
+ help|-h|--help) usage; exit 0;;
+esac
+[ "$#" -ge 3 ] || { usage; exit 2; }
+iface=$1
+case "$iface" in ''|*[!a-zA-Z0-9_.-]*) exit 2;; esac
+mac=$(printf '%s' "$2" | tr A-F a-f)
+case "$mac" in *[!0-9a-f:]*) exit 2;; esac
+echo "$mac" | grep -Eq '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' || exit 2
+iw dev "$iface" info | grep -Eq 'channel [0-9]+ .5[0-9]{3} MHz' || { echo 'Need active 5 GHz interface' >&2; exit 1; }
+phy=$(cat "/sys/class/net/$iface/phy80211/index")
+dir="$base/phy$phy"
+f="$dir/netdev:$iface/stations/$mac/vht_lab"
+[ -f "$f" ] || { echo "No Lab station $mac on $iface" >&2; exit 1; }
+case "$3" in
+ show|stats) [ "$#" = 3 ] || exit 2;;
+ reset) [ "$#" = 3 ] || exit 2; printf 'reset\n' > "$f";;
+ set)
+  [ "$#" = 5 ] || exit 2
+  case "$4:$5" in
+   stats:on) v=1;;
+   stats:off) v=0;;
+   tx_ba:off|rx_ba:off|tx_amsdu:off) v=1;;
+   tx_ba:auto|rx_ba:auto|tx_amsdu:auto|rx_window:auto|tx_window:auto|reorder_ms:auto|rc_ampdu_est:auto|tx_attempt_cap:auto|tid_mask:auto) v=0;;
+   tx_window:*|rx_window:*|tx_amsdu:*|reorder_ms:*|rc_ampdu_est:*|tx_attempt_cap:*|tid_mask:*)
+    case "$5" in ''|0*|*[!0-9]*) exit 2;; esac
+    v=$5;;
+   *) usage; exit 2;;
+  esac
+  case "$4" in *[!a-z_]*) exit 2;; esac
+  case "$5" in *[!a-z0-9]*) exit 2;; esac
+  printf '%s %s\n' "$4" "$v" > "$f";;
+ *) usage; exit 2;;
+esac
+cat "$f"
+cat "$dir/mt76/lab_mib"
+if [ "$3" = stats ]; then
+ iw dev "$iface" station get "$mac"
+ cat "$dir/mt76/ampdu_stat"
+fi
