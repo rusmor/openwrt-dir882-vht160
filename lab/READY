@@ -1,0 +1,3 @@
+Build 1: DIR-882 A1 VHT160 Lab (experimental, no deployment)
+Baseline: OpenWrt 25.12.6, Minstrel 601.
+Only the lab workflow consumes these patches. Main is unchanged.
