@@ -1,0 +1,415 @@
+--- a/include/net/mac80211.h
++++ b/include/net/mac80211.h
+@@ -2489,6 +2489,62 @@
+ 	struct ieee80211_sta_txpwr txpwr;
+ };
+ 
++struct dir882_lab {
++	u32 tx_ba;
++	u32 rx_ba;
++	u32 tx_window;
++	u32 rx_window;
++	u32 reorder_ms;
++	u32 tx_amsdu;
++	u32 rc_ampdu_est;
++	u32 tx_attempt_cap;
++	u32 tid_mask;
++	u32 stats;
++	atomic_t txs;
++	atomic_t ampdu;
++	atomic_t ba_error;
++	atomic_t ack_timeout;
++	atomic_t rts_timeout;
++	atomic_t queue_timeout;
++	atomic_t txop_timeout;
++	atomic_t attempts;
++	atomic_t late;
++	atomic_t duplicate;
++	atomic_t overshoot;
++	atomic_t buffered;
++	atomic_t expired;
++	atomic_t amsdu_join;
++	atomic_t cap_hits;
++	atomic_t tx_block;
++	atomic_t rx_block;
++	atomic_t tx_start;
++	atomic_t rx_start;
++	atomic_t tx_stop;
++	atomic_t rx_stop;
++	atomic_t wait_ms[8], depth[5], tx_tid[16], rx_tid[16];
++	atomic_t bw[2][4], mcs[2][10], nss[2][4], sgi[2];
++};
++
++static inline bool dir882_selected(struct dir882_lab *l, unsigned int tid)
++{
++	u32 mask = READ_ONCE(l->tid_mask);
++
++	return tid < 16 && ((mask ? mask : 1) & BIT(tid));
++}
++
++static inline void dir882_rate(struct dir882_lab *l, int d, unsigned int bw,
++			       unsigned int mcs, unsigned int nss, bool sgi)
++{
++	if (bw < 4)
++		atomic_inc(&l->bw[d][bw]);
++	if (mcs < 10)
++		atomic_inc(&l->mcs[d][mcs]);
++	if (nss && nss <= 4)
++		atomic_inc(&l->nss[d][nss - 1]);
++	if (sgi)
++		atomic_inc(&l->sgi[d]);
++}
++
+ /**
+  * struct ieee80211_sta - station table entry
+  *
+@@ -2567,6 +2623,7 @@
+ 	struct ieee80211_txq *txq[IEEE80211_NUM_TIDS + 1];
+ 
+ 	u16 valid_links;
++	struct dir882_lab lab;
+ 	struct ieee80211_link_sta deflink;
+ 	struct ieee80211_link_sta __rcu *link[IEEE80211_MLD_MAX_NUM_LINKS];
+ 
+--- a/net/mac80211/agg-tx.c
++++ b/net/mac80211/agg-tx.c
+@@ -482,6 +482,9 @@
+ 		buf_size = IEEE80211_MAX_AMPDU_BUF_HT;
+ 	}
+ 
++	if (dir882_selected(&sta->sta.lab, tid) && sta->sta.lab.tx_window)
++		buf_size = min_t(u16, buf_size, sta->sta.lab.tx_window);
++
+ 	/* send AddBA request */
+ 	ieee80211_send_addba_request(sta, tid, tid_tx->dialog_token,
+ 				     tid_tx->ssn, buf_size, tid_tx->timeout);
+@@ -522,7 +525,10 @@
+ 	synchronize_net();
+ 
+ 	params.ssn = sta->tid_seq[tid] >> 4;
+-	ret = drv_ampdu_action(local, sdata, &params);
++	if (dir882_selected(&sta->sta.lab, tid) && sta->sta.lab.tx_ba)
++		ret = -EINVAL;
++	else
++		ret = drv_ampdu_action(local, sdata, &params);
+ 	tid_tx->ssn = params.ssn;
+ 	if (ret == IEEE80211_AMPDU_TX_START_DELAY_ADDBA) {
+ 		return;
+@@ -641,6 +647,12 @@
+ 	    sdata->vif.type != NL80211_IFTYPE_ADHOC)
+ 		return -EINVAL;
+ 
++	if (dir882_selected(&sta->sta.lab, tid) && READ_ONCE(sta->sta.lab.tx_ba)) {
++		if (READ_ONCE(sta->sta.lab.stats))
++			atomic_inc(&sta->sta.lab.tx_block);
++		return -EINVAL;
++	}
++
+ 	if (test_sta_flag(sta, WLAN_STA_BLOCK_BA)) {
+ 		ht_dbg(sdata,
+ 		       "BA sessions blocked - Denying BA session request %pM tid %d\n",
+@@ -990,6 +1002,8 @@
+ 					  &buf_size);
+ 
+ 	buf_size = min(buf_size, local->hw.max_tx_aggregation_subframes);
++	if (dir882_selected(&sta->sta.lab, tid) && sta->sta.lab.tx_window)
++		buf_size = min_t(u16, buf_size, sta->sta.lab.tx_window);
+ 
+ 	txq = sta->sta.txq[tid];
+ 	if (!amsdu && txq)
+--- a/net/mac80211/agg-rx.c
++++ b/net/mac80211/agg-rx.c
+@@ -308,6 +308,12 @@
+ 		goto end;
+ 	}
+ 
++	if (dir882_selected(&sta->sta.lab, tid) && READ_ONCE(sta->sta.lab.rx_ba)) {
++		if (READ_ONCE(sta->sta.lab.stats))
++			atomic_inc(&sta->sta.lab.rx_block);
++		goto end;
++	}
++
+ 	if (test_sta_flag(sta, WLAN_STA_BLOCK_BA)) {
+ 		ht_dbg(sta->sdata,
+ 		       "Suspend in progress - Denying ADDBA request (%pM tid %d)\n",
+@@ -344,6 +350,8 @@
+ 	/* make sure the size doesn't exceed the maximum supported by the hw */
+ 	if (buf_size > sta->sta.max_rx_aggregation_subframes)
+ 		buf_size = sta->sta.max_rx_aggregation_subframes;
++	if (dir882_selected(&sta->sta.lab, tid) && sta->sta.lab.rx_window)
++		buf_size = min_t(u16, buf_size, sta->sta.lab.rx_window);
+ 	params.buf_size = buf_size;
+ 
+ 	ht_dbg(sta->sdata, "AddBA Req buf_size=%d for %pM\n",
+--- a/net/mac80211/tx.c
++++ b/net/mac80211/tx.c
+@@ -3467,6 +3467,15 @@
+ 	int n = 2, nfrags, pad = 0;
+ 	u16 hdrlen;
+ 
++	if (dir882_selected(&sta->sta.lab, tid)) {
++		u32 limit = READ_ONCE(sta->sta.lab.tx_amsdu);
++
++		if (limit == 1)
++			return false;
++		if (limit)
++			max_amsdu_len = min_t(int, max_amsdu_len, limit);
++	}
++
+ 	if (!ieee80211_hw_check(&local->hw, TX_AMSDU))
+ 		return false;
+ 
+@@ -3559,6 +3568,8 @@
+ 		goto out_recalc;
+ 
+ 	ret = true;
++	if (READ_ONCE(sta->sta.lab.stats))
++		atomic_inc(&sta->sta.lab.amsdu_join);
+ 	data = skb_push(skb, ETH_ALEN + 2);
+ 	ether_addr_copy(data, da);
+ 	ether_addr_copy(data + ETH_ALEN, sa);
+--- a/net/mac80211/rc80211_minstrel_ht.c
++++ b/net/mac80211/rc80211_minstrel_ht.c
+@@ -494,6 +494,13 @@
+ 	if (minstrel_ht_is_legacy_group(MI_RATE_GROUP(mi->max_tp_rate[0])))
+ 		return 1;
+ 
++	if (mi->sta) {
++		u32 estimate = READ_ONCE(mi->sta->lab.rc_ampdu_est);
++
++		if (estimate)
++			return estimate;
++	}
++
+ 	duration = minstrel_get_duration(mi->max_tp_rate[0]);
+ 
+ 	if (duration > 400 * 1000)
+--- a/net/mac80211/debugfs_sta.c
++++ b/net/mac80211/debugfs_sta.c
+@@ -437,6 +437,218 @@
+ 					  sta_agg_status_do_write, sta);
+ }
+ STA_OPS_RW(agg_status);
++
++static ssize_t sta_vht_lab_do_read(struct wiphy *wiphy, struct file *file,
++				   char *buf, size_t bufsz, void *data)
++{
++	struct sta_info *sta = data;
++	struct dir882_lab *l = &sta->sta.lab;
++	char *p = buf;
++	int i, d;
++
++#define LAB_PRINT(...) p += scnprintf(p, buf + bufsz - p, __VA_ARGS__)
++#define LAB_OPT(k) LAB_PRINT(#k "=%u ", l->k)
++#define LAB_CNT(k) LAB_PRINT(#k "=%u ", (u32)atomic_read(&l->k))
++#define LAB_ARRAY(a) do { \
++	LAB_PRINT(#a "="); \
++	for (i = 0; i < ARRAY_SIZE(l->a); i++) \
++		LAB_PRINT("%u,", (u32)atomic_read(&l->a[i])); \
++	LAB_PRINT("\n"); \
++} while (0)
++	LAB_OPT(tx_ba);
++	LAB_OPT(rx_ba);
++	LAB_OPT(tx_window);
++	LAB_OPT(rx_window);
++	LAB_OPT(reorder_ms);
++	LAB_OPT(tx_amsdu);
++	LAB_OPT(rc_ampdu_est);
++	LAB_OPT(tx_attempt_cap);
++	LAB_OPT(tid_mask);
++	LAB_OPT(stats);
++	LAB_PRINT("\n");
++	LAB_CNT(txs);
++	LAB_CNT(ampdu);
++	LAB_CNT(ba_error);
++	LAB_CNT(ack_timeout);
++	LAB_CNT(rts_timeout);
++	LAB_CNT(queue_timeout);
++	LAB_CNT(txop_timeout);
++	LAB_CNT(attempts);
++	LAB_CNT(late);
++	LAB_CNT(duplicate);
++	LAB_CNT(overshoot);
++	LAB_CNT(buffered);
++	LAB_CNT(expired);
++	LAB_CNT(amsdu_join);
++	LAB_CNT(cap_hits);
++	LAB_CNT(tx_block);
++	LAB_CNT(rx_block);
++	LAB_CNT(tx_start);
++	LAB_CNT(rx_start);
++	LAB_CNT(tx_stop);
++	LAB_CNT(rx_stop);
++	LAB_PRINT("\n");
++	LAB_ARRAY(wait_ms);
++	LAB_ARRAY(depth);
++	LAB_ARRAY(tx_tid);
++	LAB_ARRAY(rx_tid);
++	for (d = 0; d < 2; d++) {
++		LAB_PRINT("%s sgi=%u ", d ? "RX" : "TX", (u32)atomic_read(&l->sgi[d]));
++		LAB_ARRAY(bw[d]);
++		LAB_ARRAY(mcs[d]);
++		LAB_ARRAY(nss[d]);
++	}
++	for (i = 0; i < 8; i++) {
++		struct tid_ampdu_tx *t = wiphy_dereference(wiphy, sta->ampdu_mlme.tid_tx[i]);
++		struct tid_ampdu_rx *r = wiphy_dereference(wiphy, sta->ampdu_mlme.tid_rx[i]);
++
++		LAB_PRINT("tid=%d tx_oper=%d tx_window=%u rx_active=%d rx_window=%u\n",
++			  i, t && test_bit(HT_AGG_STATE_OPERATIONAL, &t->state),
++			  t ? t->buf_size : 0,
++			  !!test_bit(i, sta->ampdu_mlme.agg_session_valid),
++			  r ? r->buf_size : 0);
++	}
++#undef LAB_ARRAY
++#undef LAB_CNT
++#undef LAB_OPT
++#undef LAB_PRINT
++	return p - buf;
++}
++
++static ssize_t sta_vht_lab_read(struct file *file, char __user *userbuf,
++				size_t count, loff_t *ppos)
++{
++	struct sta_info *sta = file->private_data;
++	char *buf = kmalloc(4096, GFP_KERNEL);
++	ssize_t ret;
++
++	if (!buf)
++		return -ENOMEM;
++	ret = wiphy_locked_debugfs_read(sta->local->hw.wiphy, file, buf, 4096,
++					userbuf, count, ppos, sta_vht_lab_do_read, sta);
++	kfree(buf);
++	return ret;
++}
++
++static ssize_t sta_vht_lab_do_write(struct wiphy *wiphy, struct file *file,
++				    char *buf, size_t count, void *data)
++{
++	struct sta_info *sta = data;
++	struct dir882_lab *l = &sta->sta.lab;
++	u32 old_mask = l->tid_mask ?: 1, v = 0;
++	bool tx = false, rx = false;
++	char *key = strsep(&buf, " ");
++	int i;
++
++	if (buf && kstrtou32(buf, 0, &v))
++		return -EINVAL;
++	if (!buf && !strcmp(strim(key), "reset")) {
++		tx = l->tx_ba || l->tx_window;
++		rx = l->rx_ba || l->rx_window;
++		WRITE_ONCE(l->tx_ba, 0);
++		WRITE_ONCE(l->rx_ba, 0);
++		WRITE_ONCE(l->tx_window, 0);
++		WRITE_ONCE(l->rx_window, 0);
++		WRITE_ONCE(l->reorder_ms, 0);
++		WRITE_ONCE(l->tx_amsdu, 0);
++		WRITE_ONCE(l->rc_ampdu_est, 0);
++		WRITE_ONCE(l->tx_attempt_cap, 0);
++		WRITE_ONCE(l->tid_mask, 0);
++		WRITE_ONCE(l->stats, 0);
++	} else if (!buf) {
++		return -EINVAL;
++	} else if (!strcmp(key, "tx_ba")) {
++		if (v && v != 1)
++			return -EINVAL;
++		if (v == l->tx_ba)
++			return count;
++		WRITE_ONCE(l->tx_ba, v);
++		tx = true;
++	} else if (!strcmp(key, "rx_ba")) {
++		if (v && v != 1)
++			return -EINVAL;
++		if (v == l->rx_ba)
++			return count;
++		WRITE_ONCE(l->rx_ba, v);
++		rx = true;
++	} else if (!strcmp(key, "tx_window")) {
++		if (v && v != 4 && v != 8 && v != 12 && v != 24 && v != 36 && v != 48 && v != 54 && v != 64)
++			return -EINVAL;
++		if (v == l->tx_window)
++			return count;
++		WRITE_ONCE(l->tx_window, v);
++		tx = true;
++	} else if (!strcmp(key, "rx_window")) {
++		if (v && v != 8 && v != 16 && v != 32 && v != 64)
++			return -EINVAL;
++		if (v == l->rx_window)
++			return count;
++		WRITE_ONCE(l->rx_window, v);
++		rx = true;
++	} else if (!strcmp(key, "reorder_ms")) {
++		if (v && v != 20 && v != 40 && v != 60 && v != 100)
++			return -EINVAL;
++		if (v == l->reorder_ms)
++			return count;
++		WRITE_ONCE(l->reorder_ms, v);
++	} else if (!strcmp(key, "tx_amsdu")) {
++		if (v && v != 1 && v != 2048 && v != 4096)
++			return -EINVAL;
++		if (v == l->tx_amsdu)
++			return count;
++		WRITE_ONCE(l->tx_amsdu, v);
++	} else if (!strcmp(key, "rc_ampdu_est")) {
++		if (v && v != 1 && v != 2 && v != 4 && v != 8 && v != 16)
++			return -EINVAL;
++		if (v == l->rc_ampdu_est)
++			return count;
++		WRITE_ONCE(l->rc_ampdu_est, v);
++	} else if (!strcmp(key, "tx_attempt_cap")) {
++		if (v && v != 4 && v != 8 && v != 12)
++			return -EINVAL;
++		if (v == l->tx_attempt_cap)
++			return count;
++		WRITE_ONCE(l->tx_attempt_cap, v);
++	} else if (!strcmp(key, "tid_mask")) {
++		if (v > 255)
++			return -EINVAL;
++		if (v == l->tid_mask)
++			return count;
++		WRITE_ONCE(l->tid_mask, v);
++		tx = l->tx_ba || l->tx_window;
++		rx = l->rx_ba || l->rx_window;
++	} else if (!strcmp(key, "stats")) {
++		if (v && v != 1)
++			return -EINVAL;
++		if (v == l->stats)
++			return count;
++		WRITE_ONCE(l->stats, v);
++	} else {
++		return -EINVAL;
++	}
++	for (i = 0; i < 8; i++) {
++		if (!((old_mask | (l->tid_mask ?: 1)) & BIT(i)))
++			continue;
++		if (tx && wiphy_dereference(wiphy, sta->ampdu_mlme.tid_tx[i]))
++			ieee80211_stop_tx_ba_session(&sta->sta, i);
++		if (rx && test_bit(i, sta->ampdu_mlme.agg_session_valid))
++			__ieee80211_stop_rx_ba_session(sta, i, WLAN_BACK_RECIPIENT,
++						       WLAN_REASON_QSTA_NOT_USE, true);
++	}
++	return count;
++}
++
++static ssize_t sta_vht_lab_write(struct file *file, const char __user *userbuf,
++				 size_t count, loff_t *ppos)
++{
++	struct sta_info *sta = file->private_data;
++	char buf[64];
++
++	return wiphy_locked_debugfs_write(sta->local->hw.wiphy, file, buf,
++					  sizeof(buf), userbuf, count,
++					  sta_vht_lab_do_write, sta);
++}
++STA_OPS_RW(vht_lab);
+ 
+ /* link sta attributes */
+ #define LINK_STA_OPS(name)						\
+@@ -1256,6 +1468,7 @@
+ 	DEBUGFS_ADD(num_ps_buf_frames);
+ 	DEBUGFS_ADD(last_seq_ctrl);
+ 	DEBUGFS_ADD(agg_status);
++	debugfs_create_file("vht_lab", 0600, sta->debugfs_dir, sta, &sta_vht_lab_ops);
+ 	/* FIXME: Kept here as the statistics are only done on the deflink */
+ 	DEBUGFS_ADD_COUNTER(tx_filtered, deflink.status_stats.filtered);
+ 
