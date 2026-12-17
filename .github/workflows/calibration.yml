@@ -1,0 +1,104 @@
+name: DIR-882 A1 VHT160 Lab 2 Calibration
+on:
+  workflow_dispatch:
+  push:
+    branches: [vht160-lab2-calibration]
+    paths: ['lab2/READY']
+permissions:
+  contents: read
+concurrency:
+  group: dir882-lab2
+  cancel-in-progress: false
+jobs:
+  firmware:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev python3-setuptools python3-pyelftools rsync swig unzip zlib1g-dev file wget curl zstd libelf-dev ecj fastjar
+          df -h .
+      - name: Fetch pinned release and apply Lab controls
+        run: |
+          git clone --depth 1 -b v25.12.6 https://github.com/openwrt/openwrt.git src
+          cd src
+          test "$(git rev-parse HEAD)" = 64900e756efa667774214f9c6b17c113222e01f7
+          grep -Fx 'PKG_VERSION:=6.18.55' package/kernel/mac80211/Makefile
+          p=package/kernel/mac80211/patches/subsys/601-mac80211_160MHz_support.patch
+          test ! -e "$p"
+          curl -fsSL --retry 4 "https://raw.githubusercontent.com/Sinbiosis/openwrt/879fb4a400c26f7e0f79ec57e34b576e79a13982/$p" -o "$p"
+          echo "54da84788aadd04691d3b442bc6968e73c66b3f471eac4af0ed4e05dba706b40  $p" | sha256sum -c -
+          grep -Fx 'PKG_SOURCE_VERSION:=39c960c3ada558b4c2e7915772483d3731573d09' package/kernel/mt76/Makefile
+          cp ../lab/mac.patch package/kernel/mac80211/patches/subsys/999-vht-lab.patch
+          cp ../lab/mt.patch package/kernel/mt76/patches/999-vht-lab.patch
+          cp ../lab2/calibration.patch package/kernel/mt76/patches/999-z-calibration.patch
+          install -Dm755 ../lab2/wifi-cal files/usr/sbin/wifi-cal
+          sh -n files/usr/sbin/wifi-cal
+          install -Dm755 ../lab/wifi-lab files/usr/sbin/wifi-lab
+          sh -n files/usr/sbin/wifi-lab
+          echo "$GITHUB_SHA" > files/usr/sbin/vht-lab-version
+          cat > feeds.conf <<'EOF'
+          src-git packages https://github.com/openwrt/packages.git^093d551675b1119a06ef224d419905e8d6b2af1a
+          src-git luci https://github.com/openwrt/luci.git^75a306df84a020c57a631ef5b4c02ace56d93387
+          EOF
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          cat > .config <<'EOF'
+          CONFIG_TARGET_ramips=y
+          CONFIG_TARGET_ramips_mt7621=y
+          CONFIG_TARGET_ramips_mt7621_DEVICE_dlink_dir-882-a1=y
+          CONFIG_PACKAGE_luci-ssl=y
+          CONFIG_PACKAGE_kmod-mt7615e=y
+          CONFIG_PACKAGE_kmod-mt7615-firmware=y
+          CONFIG_PACKAGE_iwinfo=y
+          CONFIG_PACKAGE_MAC80211_DEBUGFS=y
+          CONFIG_KERNEL_DEBUG_FS=y
+          EOF
+          make defconfig
+          for k in TARGET_ramips_mt7621_DEVICE_dlink_dir-882-a1 PACKAGE_MAC80211_DEBUGFS KERNEL_DEBUG_FS PACKAGE_luci-ssl PACKAGE_kmod-mt7615e PACKAGE_kmod-mt7615-firmware; do
+            grep -Fx "CONFIG_$k=y" .config
+          done
+          ./scripts/diffconfig.sh > ../build.config
+      - name: Download sources and build patched firmware
+        working-directory: src
+        run: |
+          make -j8 download
+          df -h .
+          make -j"$(nproc)" || make -j1 V=s
+      - name: Verify experimental sysupgrade image
+        run: |
+          out=src/bin/targets/ramips/mt7621
+          img=$(find "$out" -maxdepth 1 -name '*-ramips-mt7621-dlink_dir-882-a1-squashfs-sysupgrade.bin')
+          test -s "$img"
+          test "$(stat -c %s "$img")" -le 16384000
+          src/staging_dir/host/bin/fwtool -i metadata.json "$img"
+          cat metadata.json
+          jq -e '((.new_supported_devices // .supported_devices) | index("dlink,dir-882-a1")) != null and .version.target == "ramips/mt7621" and .version.version == "25.12.6"' metadata.json
+          find src/build_dir -path '*/backports-6.18.55/net/mac80211/rc80211_minstrel_ht.c' -exec grep -HF 'VHT_GROUP(2, 1, BW_160)' {} + | grep -F BW_160
+          find src/build_dir -path '*/root-ramips/usr/sbin/wifi-lab' -print | grep wifi-lab
+          find src/build_dir -name mac80211.ko -exec grep -al vht_lab {} + | grep mac80211
+          find src/build_dir -name mt7615-common.ko -exec grep -al lab_mib {} + | grep mt7615
+          find src/build_dir -path '*/root-ramips/usr/sbin/wifi-cal' -print | grep wifi-cal
+          for marker in lab2_cal lab2_status; do
+            find src/build_dir -name mt7615-common.ko -exec grep -al "$marker" {} + | grep mt7615
+          done
+          mkdir output
+          cp lab2/README.md output/
+          cp src/files/usr/sbin/vht-lab-version output/
+          cp "$img" output/LAB2-CAL-dir882-a1-25.12.6-vht160-sysupgrade.bin
+          cp build.config metadata.json src/feeds.conf "$out"/*.manifest output/
+          cd output
+          sha256sum *.bin | tee SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lab2-cal-dir882-a1-${{ github.run_number }}
+          path: output/
+          if-no-files-found: error
+          retention-days: 30
