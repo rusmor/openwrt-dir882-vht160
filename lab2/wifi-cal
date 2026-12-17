@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+usage() { echo 'wifi-cal <5GHz-interface> show|stock|rx|tx|both'; }
+case ${1:-} in help|-h|--help) usage; exit 0;; esac
+[ "$#" = 2 ] || { usage; exit 2; }
+case "$1" in ''|*[!a-zA-Z0-9_.-]*) exit 2;; esac
+phy=$(cat "/sys/class/net/$1/phy80211/index")
+dir="/sys/kernel/debug/ieee80211/phy$phy/mt76"
+test -r "$dir/lab2_status" || { echo 'Lab 2 unavailable' >&2; exit 1; }
+case "$2" in
+ show) cat "$dir/lab2_status"; exit 0;;
+ stock) v=0;;
+ rx) v=1;;
+ tx) v=2;;
+ both) v=3;;
+ *) usage; exit 2;;
+esac
+iw dev "$1" info | grep -Eq 'channel [0-9]+ .5[0-9]{3} MHz' || exit 1
+printf '%s' "$v" > "$dir/lab2_cal"
+test "$(cat "$dir/lab2_cal")" = "$v"
+echo 'Request staged in RAM for next channel setup. No radio restart performed.'
+cat "$dir/lab2_status"
