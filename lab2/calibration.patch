@@ -1,0 +1,139 @@
+--- a/mt7615/mt7615.h
++++ b/mt7615/mt7615.h
+@@ -159,6 +159,12 @@
+ 	struct mt7615_dev *dev;
+ 
+ 	struct ieee80211_vif *monitor_vif;
++	/* Lab 2: volatile request and last channel setup, zero at probe. */
++	u32 lab2_request;
++	u32 lab2_runs;
++	u16 lab2_center;
++	u8 lab2_mode, lab2_rx, lab2_tx;
++	int lab2_ret;
+ 
+ 	u8 n_beacon_vif;
+ 
+--- a/mt7615/main.c
++++ b/mt7615/main.c
+@@ -290,7 +290,17 @@
+ 
+ 	mt76_connac_pm_wake(mphy, &dev->pm);
+ 
++	phy->lab2_mode = 0;
++	phy->lab2_rx = 0;
++	phy->lab2_tx = 0;
++	phy->lab2_center = mphy->chandef.center_freq1;
+ 	if (is_mt7615(&dev->mt76) && dev->flash_eeprom) {
++		if (phy == &dev->phy && mphy->chandef.chan &&
++		    mphy->chandef.chan->band == NL80211_BAND_5GHZ &&
++		    (mphy->chandef.width == NL80211_CHAN_WIDTH_80 ||
++		     mphy->chandef.width == NL80211_CHAN_WIDTH_160))
++			phy->lab2_mode = READ_ONCE(phy->lab2_request);
++
+ 		ret = mt7615_mcu_apply_rx_dcoc(phy);
+ 		if (ret)
+ 			goto out;
+@@ -319,6 +329,8 @@
+ 	phy->chfreq = mt76_rr(dev, MT_CHFREQ(ext_phy));
+ 
+ out:
++	phy->lab2_ret = ret;
++	phy->lab2_runs++;
+ 	mt76_connac_power_save_sched(mphy, &dev->pm);
+ 
+ 	if (!mt76_testmode_enabled(phy->mt76)) {
+--- a/mt7615/mcu.c
++++ b/mt7615/mcu.c
+@@ -2340,6 +2340,8 @@
+ 
+ again:
+ 	req.runtime_calibration = 1;
++	if (phy->lab2_mode & BIT(0))
++		goto out;
+ 	freq_idx = mt7615_dcoc_freq_idx(center_freq, chandef->width);
+ 	if (freq_idx < 0)
+ 		goto out;
+@@ -2353,6 +2355,10 @@
+ 	req.center_freq = cpu_to_le16(center_freq);
+ 	ret = mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(RXDCOC_CAL), &req,
+ 				sizeof(req), true);
++	if (phy->lab2_mode && ret)
++		return ret;
++	if (phy->lab2_mode && req.runtime_calibration)
++		phy->lab2_rx |= BIT(req.is_freq2);
+ 
+ 	if ((chandef->width == NL80211_CHAN_WIDTH_80P80 ||
+ 	     chandef->width == NL80211_CHAN_WIDTH_160) && !req.is_freq2) {
+@@ -2461,6 +2467,8 @@
+ 
+ again:
+ 	req.runtime_calibration = 1;
++	if (phy->lab2_mode & BIT(1))
++		goto out;
+ 	freq_idx = mt7615_dpd_freq_idx(center_freq, chandef->width);
+ 	if (freq_idx < 0)
+ 		goto out;
+@@ -2474,6 +2482,10 @@
+ 	req.center_freq = cpu_to_le16(center_freq);
+ 	ret = mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(TXDPD_CAL),
+ 				&req, sizeof(req), true);
++	if (phy->lab2_mode && ret)
++		return ret;
++	if (phy->lab2_mode && req.runtime_calibration)
++		phy->lab2_tx |= BIT(req.is_freq2);
+ 
+ 	if ((chandef->width == NL80211_CHAN_WIDTH_80P80 ||
+ 	     chandef->width == NL80211_CHAN_WIDTH_160) && !req.is_freq2) {
+--- a/mt7615/debugfs.c
++++ b/mt7615/debugfs.c
+@@ -561,6 +561,41 @@
+ 	return 0;
+ }
+ 
++static int mt7615_lab2_get(void *data, u64 *val)
++{
++	struct mt7615_dev *dev = data;
++
++	*val = READ_ONCE(dev->phy.lab2_request);
++	return 0;
++}
++
++static int mt7615_lab2_set(void *data, u64 val)
++{
++	struct mt7615_dev *dev = data;
++
++	if (val > 3)
++		return -EINVAL;
++	if (val && (!is_mt7615(&dev->mt76) || !dev->flash_eeprom))
++		return -EOPNOTSUPP;
++	WRITE_ONCE(dev->phy.lab2_request, (u32)val);
++	return 0;
++}
++DEFINE_DEBUGFS_ATTRIBUTE(fops_lab2, mt7615_lab2_get, mt7615_lab2_set, "%llu\n");
++
++static int mt7615_lab2_status_show(struct seq_file *file, void *data)
++{
++	struct mt7615_dev *dev = file->private;
++	struct mt7615_phy *p = &dev->phy;
++
++	mutex_lock(&dev->mt76.mutex);
++	seq_printf(file, "requested=%u last=%u center=%u rx_mask=%u tx_mask=%u ret=%d runs=%u\n",
++		   READ_ONCE(p->lab2_request), p->lab2_mode, p->lab2_center,
++		   p->lab2_rx, p->lab2_tx, p->lab2_ret, p->lab2_runs);
++	mutex_unlock(&dev->mt76.mutex);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(mt7615_lab2_status);
++
+ int mt7615_init_debugfs(struct mt7615_dev *dev)
+ {
+ 	struct dentry *dir;
+@@ -577,6 +612,8 @@
+ 					    mt76_queues_read);
+ 	debugfs_create_devm_seqfile(dev->mt76.dev, "acq", dir,
+ 				    mt7615_queues_acq);
++	debugfs_create_file("lab2_cal", 0600, dir, dev, &fops_lab2);
++	debugfs_create_file("lab2_status", 0400, dir, dev, &mt7615_lab2_status_fops);
+ 	debugfs_create_file("lab_mib", 0400, dir, dev, &mt7615_lab_mib_fops);
+ 	debugfs_create_file("ampdu_stat", 0400, dir, dev, &mt7615_ampdu_stat_fops);
+ 	debugfs_create_file("scs", 0600, dir, dev, &fops_scs);
